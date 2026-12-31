@@ -2,8 +2,9 @@ package com.TGFN.alpinerunner
 
 import android.content.Context
 
-fun interface ProotLogCallback {
+interface ProotLogCallback {
     fun onLog(line: String)
+    fun onData(data: ByteArray)
 }
 
 class ProotLauncher {

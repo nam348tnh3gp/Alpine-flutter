@@ -220,6 +220,7 @@ class _HomeScreenState extends State<HomeScreen> {
             tab.running = false;
             tab.stopping = false;
           });
+          tab.terminal.write('\r\n[Tiến trình đã kết thúc - nhấn Enter để đóng]\r\n');
         }
       },
     );
@@ -229,6 +230,11 @@ class _HomeScreenState extends State<HomeScreen> {
     });
 
     tab.terminal.onOutput = (data) {
+      // Giống Termux: tiến trình đã thoát, nhấn Enter để đóng tab
+      if (!tab.running) {
+        if (data == '\r') _closeTab(tab);
+        return;
+      }
       if (tab.ctrlActive) {
         tab.proot.sendInput(_applyCtrl(data));
         setState(() => tab.ctrlActive = false); // Tự tắt sau khi gửi
@@ -265,7 +271,7 @@ class _HomeScreenState extends State<HomeScreen> {
     try {
       await tab.proot.start(
         command: ['/bin/sh', '-l'],
-        onStdout: (s) => tab.terminal.write(_sanitizeTerminalOutput(s)),
+        onStdout: (s) => tab.terminal.write(s),
         rows: rows,
         cols: cols,
       );
@@ -351,18 +357,21 @@ class _HomeScreenState extends State<HomeScreen> {
 
   void _closeCurrentTab() {
     if (_currentTabIndex == null || _tabs.isEmpty) return;
-    final tab = _tabs[_currentTabIndex!];
-    tab.dispose();
+    _closeTab(_tabs[_currentTabIndex!]);
+  }
+
+  void _closeTab(TerminalTab tab) {
+    final index = _tabs.indexOf(tab);
+    if (index < 0) return;
     setState(() {
-      _tabs.removeAt(_currentTabIndex!);
-      if (_tabs.isEmpty) {
-        _currentTabIndex = null;
-      } else {
-        _currentTabIndex = (_currentTabIndex! >= _tabs.length)
-            ? _tabs.length - 1
-            : _currentTabIndex;
-      }
+      _tabs.removeAt(index);
+      var current = _currentTabIndex ?? 0;
+      if (index < current) current--;
+      _currentTabIndex =
+          _tabs.isEmpty ? null : current.clamp(0, _tabs.length - 1);
     });
+    // Dispose sau khi widget đã rời cây
+    WidgetsBinding.instance.addPostFrameCallback((_) => tab.dispose());
   }
 
   // ==================== Các tiện ích UI ====================
@@ -453,15 +462,6 @@ class _HomeScreenState extends State<HomeScreen> {
       return '\x1b$input';
     }
     return input;
-  }
-
-  String _sanitizeTerminalOutput(String data) {
-    String processed = data;
-    processed = processed.replaceAll('\x1b[2J\x1b[H', '\x1b[2J\x1b[H\x1b[3J');
-    processed = processed.replaceAll('\x1b[H\x1b[2J', '\x1b[H\x1b[2J\x1b[3J');
-    processed = processed.replaceAll('\x1b[2J', '\x1b[2J\x1b[3J');
-    processed = processed.replaceAll('\x0c', '\x1b[3J\x0c');
-    return processed;
   }
 
   Future<void> _showDistroManager() async {
@@ -595,11 +595,9 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
             )
           else if (!_anyInstalled)
-            Expanded(child: _buildDistroPicker())   // 👈 FIX overflow
-          else if (_tabs.isEmpty || _currentTabIndex == null)
-            _buildBootingIndicator(),
+            Expanded(child: _buildDistroPicker()),   // 👈 FIX overflow
           if (_tabs.isNotEmpty) _buildTabBar(),
-          Expanded(
+          if (_anyInstalled || _tabs.isNotEmpty) Expanded(
             child: _tabs.isEmpty
                 ? _buildEmptyState()
                 : IndexedStack(
@@ -752,6 +750,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Widget _buildTerminalView(TerminalTab tab) {
     return GestureDetector(
+      key: ObjectKey(tab),
       onLongPress: () => _showTerminalContextMenu(tab),
       onScaleStart: (_) => tab.pinchBaseFontSize = tab.fontSize,
       onScaleUpdate: (details) {
@@ -850,27 +849,6 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  /// Hiện trong khoảnh khắc ngắn giữa lúc xác nhận đã cài Alpine và lúc
-  /// phiên CLI đầu tiên thực sự sẵn sàng (auto-boot) - trước đây khoảng
-  /// trống này để trống/nhấp nháy màn hình chọn mode, giờ thay bằng loading
-  /// rõ ràng để người dùng biết app đang tự khởi động, không phải bị treo.
-  Widget _buildBootingIndicator() {
-    return const Padding(
-      padding: EdgeInsets.all(24),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          SizedBox(
-            width: 28, height: 28,
-            child: CircularProgressIndicator(strokeWidth: 2.5),
-          ),
-          SizedBox(height: 12),
-          Text('🚀 Đang khởi động...'),
-        ],
-      ),
-    );
-  }
-
   // ==================== Extra keys bar ====================
 
   Widget _buildExtraKeysBar() {
@@ -907,12 +885,12 @@ class _HomeScreenState extends State<HomeScreen> {
             scrollDirection: Axis.horizontal,
             child: Row(
               children: [
-                _functionKey(tab, '▲', '\x1b[A', ctrl: '\x1b[1;5A', alt: '\x1b[1;3A'),
-                _functionKey(tab, '▼', '\x1b[B', ctrl: '\x1b[1;5B', alt: '\x1b[1;3B'),
-                _functionKey(tab, '◀', '\x1b[D', ctrl: '\x1b[1;5D', alt: '\x1b[1;3D'),
-                _functionKey(tab, '▶', '\x1b[C', ctrl: '\x1b[1;5C', alt: '\x1b[1;3C'),
-                _functionKey(tab, 'HOME', '\x1b[H'),
-                _functionKey(tab, 'END', '\x1b[F'),
+                _functionKey(tab, '▲', '', key: TerminalKey.arrowUp),
+                _functionKey(tab, '▼', '', key: TerminalKey.arrowDown),
+                _functionKey(tab, '◀', '', key: TerminalKey.arrowLeft),
+                _functionKey(tab, '▶', '', key: TerminalKey.arrowRight),
+                _functionKey(tab, 'HOME', '', key: TerminalKey.home),
+                _functionKey(tab, 'END', '', key: TerminalKey.end),
                 _functionKey(tab, 'PGUP', '\x1b[5~'),
                 _functionKey(tab, 'PGDN', '\x1b[6~'),
               ],
@@ -968,11 +946,11 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Widget _functionKey(TerminalTab tab, String label, String normal,
-      {String? ctrl, String? alt}) {
+      {TerminalKey? key}) {
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 4),
       child: InkWell(
-        onTap: () => _sendKey(tab, label, normal: normal, ctrl: ctrl, alt: alt),
+        onTap: () => _sendKey(tab, normal, key),
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
           decoration: BoxDecoration(
@@ -1001,24 +979,18 @@ class _HomeScreenState extends State<HomeScreen> {
     });
   }
 
-  void _sendKey(TerminalTab tab, String label,
-      {String? normal, String? ctrl, String? alt}) {
-    String value = '';
-    if (tab.ctrlActive && ctrl != null) {
-      value = ctrl;
-    } else if (tab.altActive && alt != null) {
-      value = alt;
-    } else if (normal != null) {
-      value = normal;
-    }
-
-    if (value.isNotEmpty) {
-      tab.proot.sendInput(value);
-      // Tự tắt modifier sau khi gửi (giống hành vi phím tắt thông thường)
-      setState(() {
-        tab.ctrlActive = false;
-        tab.altActive = false;
-      });
+  void _sendKey(TerminalTab tab, String normal, TerminalKey? key) {
+    final ctrl = tab.ctrlActive;
+    final alt = tab.altActive;
+    // Tắt modifier trước, để onOutput không áp dụng lần nữa
+    setState(() {
+      tab.ctrlActive = false;
+      tab.altActive = false;
+    });
+    if (key != null) {
+      tab.terminal.keyInput(key, ctrl: ctrl, alt: alt);
+    } else {
+      tab.proot.sendInput(alt ? _applyAlt(normal) : normal);
     }
   }
 }

@@ -22,81 +22,77 @@
 #define MAX_SESSIONS 16
 
 typedef struct {
+    int in_use;
     int master_fd;
-    pid_t child_pid;
+    pid_t child_pid;      // -1 sau khi đã waitpid (tránh kill nhầm PID tái sử dụng)
+    int ref_count;
     char session_id[64];
-    int ref_count;        // tăng khi dùng, giảm khi xong
-    pthread_mutex_t mutex; // mutex riêng cho từng session
 } Session;
 
 typedef struct {
     JNIEnv *env;
     jobject callback;
     jmethodID onLogMid;
+    jmethodID onDataMid;
     const char *session_id;
 } LogCtx;
 
 static Session g_sessions[MAX_SESSIONS];
-static int g_session_count = 0;
 static pthread_mutex_t g_session_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-// --- Quản lý session với ref-count ---
-static Session* find_session_locked(const char *session_id, int *out_master_fd, pid_t *out_child_pid) {
+// Slot không bao giờ bị di chuyển, nên con trỏ Session* luôn hợp lệ.
+static Session* acquire_session(const char *id) {
+    Session *found = NULL;
     pthread_mutex_lock(&g_session_mutex);
-    for (int i = 0; i < g_session_count; i++) {
-        if (strcmp(g_sessions[i].session_id, session_id) == 0) {
-            pthread_mutex_lock(&g_sessions[i].mutex);
-            g_sessions[i].ref_count++;
-            if (out_master_fd) *out_master_fd = g_sessions[i].master_fd;
-            if (out_child_pid) *out_child_pid = g_sessions[i].child_pid;
-            pthread_mutex_unlock(&g_sessions[i].mutex);
-            pthread_mutex_unlock(&g_session_mutex);
-            return &g_sessions[i];
+    for (int i = 0; i < MAX_SESSIONS; i++) {
+        if (g_sessions[i].in_use && strcmp(g_sessions[i].session_id, id) == 0) {
+            found = &g_sessions[i];
+            found->ref_count++;
+            break;
         }
     }
     pthread_mutex_unlock(&g_session_mutex);
-    return NULL;
+    return found;
 }
 
 static void release_session(Session *s) {
-    if (!s) return;
-    pthread_mutex_lock(&s->mutex);
-    s->ref_count--;
-    int should_close = (s->ref_count <= 0 && s->master_fd >= 0);
-    pthread_mutex_unlock(&s->mutex);
-    if (should_close) {
+    pthread_mutex_lock(&g_session_mutex);
+    if (--s->ref_count <= 0) {
         close(s->master_fd);
-        s->master_fd = -1;
-        // Xóa khỏi danh sách
-        pthread_mutex_lock(&g_session_mutex);
-        for (int i = 0; i < g_session_count; i++) {
-            if (strcmp(g_sessions[i].session_id, s->session_id) == 0) {
-                for (int j = i; j < g_session_count - 1; j++) {
-                    g_sessions[j] = g_sessions[j + 1];
-                }
-                g_session_count--;
-                break;
-            }
-        }
-        pthread_mutex_unlock(&g_session_mutex);
+        s->in_use = 0;
     }
+    pthread_mutex_unlock(&g_session_mutex);
 }
 
-static int add_session(const char *session_id, int master_fd, pid_t child_pid) {
+static Session* add_session(const char *id, int fd, pid_t pid) {
+    Session *s = NULL;
     pthread_mutex_lock(&g_session_mutex);
-    if (g_session_count >= MAX_SESSIONS) {
-        pthread_mutex_unlock(&g_session_mutex);
-        return -1;
+    for (int i = 0; i < MAX_SESSIONS; i++) {
+        if (!g_sessions[i].in_use) {
+            s = &g_sessions[i];
+            s->in_use = 1;
+            s->master_fd = fd;
+            s->child_pid = pid;
+            s->ref_count = 1;
+            snprintf(s->session_id, sizeof(s->session_id), "%s", id);
+            break;
+        }
     }
-    Session *s = &g_sessions[g_session_count++];
-    s->master_fd = master_fd;
-    s->child_pid = child_pid;
-    s->ref_count = 1; // runProot giữ 1 reference
-    pthread_mutex_init(&s->mutex, NULL);
-    strncpy(s->session_id, session_id, sizeof(s->session_id) - 1);
-    s->session_id[sizeof(s->session_id) - 1] = '\0';
     pthread_mutex_unlock(&g_session_mutex);
-    return 0;
+    return s;
+}
+
+// Gửi tín hiệu cho cả process group (child đã setsid)
+static int signal_session(Session *s, int sig) {
+    int alive = 0;
+    pthread_mutex_lock(&g_session_mutex);
+    if (s->child_pid > 0) {
+        alive = 1;
+        kill(-s->child_pid, sig);
+        kill(s->child_pid, sig);
+    }
+    pthread_mutex_unlock(&g_session_mutex);
+    return alive;
 }
 
 // --- Logging ---
@@ -119,42 +115,14 @@ static void emit_log(LogCtx *ctx, const char *prefix, const char *line, size_t l
     (*ctx->env)->DeleteLocalRef(ctx->env, jline);
 }
 
-// --- Kiểm tra đúng ranh giới UTF-8 ---
-// Trả về số byte ở CUỐI buf là phần đầu của 1 ký tự UTF-8 nhiều-byte CHƯA đủ dữ liệu
-// (cần giữ lại chờ đọc thêm). Trả về 0 nếu buf kết thúc "sạch" (không có ký tự dở dang).
-static size_t incomplete_utf8_tail(const unsigned char *buf, size_t len) {
-    if (len == 0) return 0;
-    size_t max_back = len < 3 ? len : 3; // ký tự UTF-8 dài nhất cần lùi tối đa 3 byte để tìm lead byte
-    for (size_t back = 1; back <= max_back; back++) {
-        unsigned char b = buf[len - back];
-        if ((b & 0xC0) != 0x80) {
-            // b là byte "lead" (hoặc ASCII thường)
-            int need;
-            if ((b & 0x80) == 0x00) need = 1;       // 0xxxxxxx (ASCII)
-            else if ((b & 0xE0) == 0xC0) need = 2;  // 110xxxxx
-            else if ((b & 0xF0) == 0xE0) need = 3;  // 1110xxxx
-            else if ((b & 0xF8) == 0xF0) need = 4;  // 11110xxx
-            else need = 1;                          // byte không hợp lệ, coi như đã "xong"
-            if ((size_t)need > back) {
-                return back; // còn thiếu continuation byte -> giữ lại `back` byte cuối
-            }
-            return 0; // ký tự đã đủ byte, an toàn để gửi hết
-        }
-    }
-    // 3 byte cuối đều là continuation byte, không thấy lead -> ký tự 4-byte dở dang, giữ hết
-    return max_back;
-}
-
-// Gửi phần "an toàn" của utf8_buf ra ngoài, giữ lại phần ký tự dở dang (nếu có) ở đầu buffer
-static void flush_utf8_safe(LogCtx *ctx, char *utf8_buf, size_t *utf8_len) {
-    size_t hold = incomplete_utf8_tail((unsigned char *)utf8_buf, *utf8_len);
-    if (*utf8_len > hold) {
-        emit_log(ctx, "[pty]", utf8_buf, *utf8_len - hold);
-        if (hold > 0) {
-            memmove(utf8_buf, utf8_buf + (*utf8_len - hold), hold);
-        }
-        *utf8_len = hold;
-    }
+static void emit_data(LogCtx *ctx, const char *buf, size_t len) {
+    if (ctx->callback == NULL || ctx->onDataMid == NULL) return;
+    jbyteArray arr = (*ctx->env)->NewByteArray(ctx->env, (jsize)len);
+    if (arr == NULL) { (*ctx->env)->ExceptionClear(ctx->env); return; }
+    (*ctx->env)->SetByteArrayRegion(ctx->env, arr, 0, (jsize)len, (const jbyte *)buf);
+    (*ctx->env)->CallVoidMethod(ctx->env, ctx->callback, ctx->onDataMid, arr);
+    if ((*ctx->env)->ExceptionCheck(ctx->env)) (*ctx->env)->ExceptionClear(ctx->env);
+    (*ctx->env)->DeleteLocalRef(ctx->env, arr);
 }
 
 // ========== CÁC HÀM JNI ==========
@@ -182,6 +150,8 @@ Java_com_TGFN_alpinerunner_ProotLauncher_runProot(
             (*env)->ExceptionClear(env);
             LOGE("logCallback không có method onLog(String)");
         }
+        ctx.onDataMid = (*env)->GetMethodID(env, cbClass, "onData", "([B)V");
+        if (ctx.onDataMid == NULL) (*env)->ExceptionClear(env);
     }
 
     const char *session_id = (*env)->GetStringUTFChars(env, sessionId, NULL);
@@ -324,17 +294,12 @@ Java_com_TGFN_alpinerunner_ProotLauncher_runProot(
             closedir(self_dir);
         }
 
-        clearenv();
-        if (envp) {
-            for (char **p = envp; *p; ++p) putenv(*p);
-        }
-
         if (chdir("/") != 0) {
             perror("chdir");
         }
 
-        execvp(proot, argv);
-        perror("execvp");
+        execve(proot, argv, envp);
+        perror("execve");
         _exit(127);
     } else if (pid < 0) {
         char msg[128];
@@ -346,11 +311,13 @@ Java_com_TGFN_alpinerunner_ProotLauncher_runProot(
         return -1;
     }
 
-    if (add_session(session_id, master_fd, pid) != 0) {
+    Session *self = add_session(session_id, master_fd, pid);
+    if (self == NULL) {
         char msg[128];
         int n = snprintf(msg, sizeof(msg), "[launcher] quá nhiều session");
         emit_log(&ctx, "[launcher]", msg, (size_t)n);
         kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
         close(master_fd);
         (*env)->ReleaseStringUTFChars(env, prootPath, proot);
         (*env)->ReleaseStringUTFChars(env, sessionId, session_id);
@@ -363,109 +330,37 @@ Java_com_TGFN_alpinerunner_ProotLauncher_runProot(
     int status = 0;
     int childExited = 0;
     int exitCode = -1;
-    char utf8_buf[4096];
-    size_t utf8_len = 0;
+    char chunk[4096];
+    ssize_t n;
 
     while (!childExited) {
         struct pollfd fds[1] = { { master_fd, POLLIN, 0 } };
         poll(fds, 1, 100);
 
-        char chunk[4096];
-        ssize_t n;
-        while ((n = read(master_fd, chunk, sizeof(chunk))) > 0) {
-            size_t off = 0;
-            while (off < (size_t)n) {
-                size_t space = sizeof(utf8_buf) - utf8_len;
-                size_t take = (size_t)n - off < space ? (size_t)n - off : space;
-                memcpy(utf8_buf + utf8_len, chunk + off, take);
-                utf8_len += take;
-                off += take;
-                if (utf8_len == sizeof(utf8_buf)) {
-                    // Buffer đầy, buộc phải gửi (kể cả nếu đang giữa 1 ký tự dở dang,
-                    // trường hợp cực hiếm, không có cách nào khác vì hết chỗ chứa)
-                    emit_log(&ctx, "[pty]", utf8_buf, utf8_len);
-                    utf8_len = 0;
-                }
-            }
-            // Gửi phần dữ liệu "an toàn" (không cắt giữa ký tự UTF-8), giữ lại phần dở dang
-            flush_utf8_safe(&ctx, utf8_buf, &utf8_len);
+        // Giới hạn số vòng để output vô hạn không chặn waitpid
+        for (int i = 0; i < 64 && (n = read(master_fd, chunk, sizeof(chunk))) > 0; i++) {
+            emit_data(&ctx, chunk, (size_t)n);
         }
-        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-            char msg[128];
-            int len = snprintf(msg, sizeof(msg), "[launcher] read lỗi: %s", strerror(errno));
-            emit_log(&ctx, "[launcher]", msg, (size_t)len);
-        }
+        if (fds[0].revents & (POLLHUP | POLLERR)) usleep(10000);
 
+        pthread_mutex_lock(&g_session_mutex);
         pid_t r = waitpid(pid, &status, WNOHANG);
-        if (r == pid) {
+        if (r == pid || (r < 0 && errno != EINTR)) {
+            self->child_pid = -1;
             childExited = 1;
-        } else if (r < 0 && errno != EINTR) {
-            char msg[128];
-            int n2 = snprintf(msg, sizeof(msg), "[launcher] waitpid lỗi: %s", strerror(errno));
-            emit_log(&ctx, "[launcher]", msg, (size_t)n2);
-            break;
         }
+        pthread_mutex_unlock(&g_session_mutex);
     }
 
-    // Đọc nốt dữ liệu còn lại — dùng CHUNG bộ đệm UTF-8 để không đảo thứ tự byte
-    {
-        char chunk[4096];
-        ssize_t n;
-        while ((n = read(master_fd, chunk, sizeof(chunk))) > 0) {
-            size_t off = 0;
-            while (off < (size_t)n) {
-                size_t space = sizeof(utf8_buf) - utf8_len;
-                size_t take = (size_t)n - off < space ? (size_t)n - off : space;
-                memcpy(utf8_buf + utf8_len, chunk + off, take);
-                utf8_len += take;
-                off += take;
-                if (utf8_len == sizeof(utf8_buf)) {
-                    emit_log(&ctx, "[pty]", utf8_buf, utf8_len);
-                    utf8_len = 0;
-                }
-            }
-        }
+    for (int i = 0; i < 256 && (n = read(master_fd, chunk, sizeof(chunk))) > 0; i++) {
+        emit_data(&ctx, chunk, (size_t)n);
     }
-    // Đây là dữ liệu cuối cùng, không còn gì đọc thêm nữa -> gửi hết, kể cả phần dở dang
-    if (utf8_len > 0) {
-        emit_log(&ctx, "[pty]", utf8_buf, utf8_len);
-        utf8_len = 0;
-    }
-
-    // Đóng và giải phóng session
-    Session *s = NULL;
-    pthread_mutex_lock(&g_session_mutex);
-    for (int i = 0; i < g_session_count; i++) {
-        if (strcmp(g_sessions[i].session_id, session_id) == 0) {
-            s = &g_sessions[i];
-            break;
-        }
-    }
-    if (s) {
-        pthread_mutex_lock(&s->mutex);
-        s->ref_count--;
-        int should_close = (s->ref_count <= 0 && s->master_fd >= 0);
-        pthread_mutex_unlock(&s->mutex);
-        if (should_close) {
-            close(s->master_fd);
-            s->master_fd = -1;
-            for (int i = 0; i < g_session_count; i++) {
-                if (strcmp(g_sessions[i].session_id, session_id) == 0) {
-                    for (int j = i; j < g_session_count - 1; j++) {
-                        g_sessions[j] = g_sessions[j + 1];
-                    }
-                    g_session_count--;
-                    break;
-                }
-            }
-        }
-    }
-    pthread_mutex_unlock(&g_session_mutex);
+    release_session(self);
 
     if (WIFEXITED(status)) {
         exitCode = WEXITSTATUS(status);
         if (exitCode == 127) {
-            const char *m = "execvp thất bại (127)";
+            const char *m = "thoát với code 127 (không chạy được lệnh)";
             emit_log(&ctx, "[launcher]", m, strlen(m));
         }
     } else if (WIFSIGNALED(status)) {
@@ -495,8 +390,8 @@ Java_com_TGFN_alpinerunner_ProotLauncher_writeToPty(
     const char *session_id = (*env)->GetStringUTFChars(env, sessionId, NULL);
     if (session_id == NULL) return -1;
 
-    int master_fd = -1;
-    Session *s = find_session_locked(session_id, &master_fd, NULL);
+    Session *s = acquire_session(session_id);
+    int master_fd = s ? s->master_fd : -1;
     if (!s) {
         LOGE("writeToPty: không tìm thấy session %s", session_id);
         (*env)->ReleaseStringUTFChars(env, sessionId, session_id);
@@ -514,12 +409,14 @@ Java_com_TGFN_alpinerunner_ProotLauncher_writeToPty(
     // Ghi lặp lại cho tới khi gửi hết toàn bộ dữ liệu — tránh short-write làm mất/cắt dữ liệu
     // (đây chính là bug gây "dán text bị dính dòng" đã được sửa ở đây)
     ssize_t total_written = 0;
-    while (total_written < len) {
+    int stalls = 0;
+    while (total_written < len && stalls < 1000) {
         ssize_t written = write(master_fd, bytes + total_written, (size_t)(len - total_written));
         if (written < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                usleep(2000); // PTY buffer đầy tạm thời, đợi rồi thử lại thay vì bỏ cuộc
+                struct pollfd w = { master_fd, POLLOUT, 0 };
+                if (poll(&w, 1, 5) <= 0) stalls++;
                 continue;
             }
             LOGE("writeToPty: write thất bại: %s", strerror(errno));
@@ -527,6 +424,7 @@ Java_com_TGFN_alpinerunner_ProotLauncher_writeToPty(
         }
         if (written == 0) break;
         total_written += written;
+        stalls = 0;
     }
 
     (*env)->ReleaseByteArrayElements(env, data, bytes, JNI_ABORT);
@@ -543,15 +441,13 @@ Java_com_TGFN_alpinerunner_ProotLauncher_killProot(
     const char *session_id = (*env)->GetStringUTFChars(env, sessionId, NULL);
     if (session_id == NULL) return;
 
-    pid_t child_pid = -1;
-    Session *s = find_session_locked(session_id, NULL, &child_pid);
+    Session *s = acquire_session(session_id);
     if (s) {
-        if (child_pid > 0) {
-            kill(child_pid, SIGTERM);
+        if (signal_session(s, SIGHUP)) {
             usleep(100000);
-            if (kill(child_pid, 0) == 0) {
-                kill(child_pid, SIGKILL);
-            }
+            signal_session(s, SIGTERM);
+            usleep(100000);
+            signal_session(s, SIGKILL);
         }
         release_session(s);
     }
@@ -568,9 +464,7 @@ Java_com_TGFN_alpinerunner_ProotLauncher_resizePty(
     const char *session_id = (*env)->GetStringUTFChars(env, sessionId, NULL);
     if (session_id == NULL) return;
 
-    int master_fd = -1;
-    pid_t child_pid = -1;
-    Session *s = find_session_locked(session_id, &master_fd, &child_pid);
+    Session *s = acquire_session(session_id);
     if (!s) {
         (*env)->ReleaseStringUTFChars(env, sessionId, session_id);
         return;
@@ -584,10 +478,7 @@ Java_com_TGFN_alpinerunner_ProotLauncher_resizePty(
         .ws_xpixel = (unsigned short) (width * 8),
         .ws_ypixel = (unsigned short) (height * 16)
     };
-    ioctl(master_fd, TIOCSWINSZ, &sz);
-    if (child_pid > 0) {
-        kill(child_pid, SIGWINCH);
-    }
+    ioctl(s->master_fd, TIOCSWINSZ, &sz); // kernel tự gửi SIGWINCH
     release_session(s);
     (*env)->ReleaseStringUTFChars(env, sessionId, session_id);
 }

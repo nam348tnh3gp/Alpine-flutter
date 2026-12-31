@@ -4,12 +4,11 @@ class ProotJNI {
   static const MethodChannel _channel = MethodChannel('alpine_runner/proot');
   static const EventChannel _logChannel = EventChannel('alpine_runner/proot_logs');
 
-  static Stream<String>? _logStream;
+  static Stream<dynamic>? _logStream;
 
-  static Stream<String> get onLog {
+  static Stream<dynamic> get onLog {
     _logStream ??= _logChannel
-        .receiveBroadcastStream()
-        .map((event) => event.toString());
+        .receiveBroadcastStream();
     return _logStream!;
   }
 

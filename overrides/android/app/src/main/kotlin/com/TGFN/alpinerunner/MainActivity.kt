@@ -1,5 +1,6 @@
 package com.TGFN.alpinerunner
 
+import android.content.Intent
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -33,6 +34,24 @@ class MainActivity : FlutterActivity() {
 
     private fun closeWriterFor(sessionId: String) {
         ptyWriters.remove(sessionId)?.shutdown()
+    }
+
+    private var activeSessions = 0
+
+    private fun sessionStarted() {
+        if (activeSessions++ == 0) {
+            startForegroundService(Intent(this, SessionService::class.java))
+        }
+    }
+
+    private fun sessionEnded() {
+        if (--activeSessions == 0) stopService(Intent(this, SessionService::class.java))
+    }
+
+    // Nút Back ở màn hình gốc: đưa app xuống nền (giữ phiên), không huỷ Activity
+    override fun popSystemNavigator(): Boolean {
+        moveTaskToBack(true)
+        return true
     }
 
     private var logSink: EventChannel.EventSink? = null
@@ -74,6 +93,7 @@ class MainActivity : FlutterActivity() {
                             result.error("BAD_ARGS", "Thiếu prootPath/args/env", null)
                             return@setMethodCallHandler
                         }
+                        sessionStarted()
                         prootExecutor.execute {
                             try {
                                 val exitCode = ProotLauncher.launch(
@@ -83,10 +103,18 @@ class MainActivity : FlutterActivity() {
                                     env,
                                     rows = rows,
                                     cols = cols,
-                                    sessionId = sessionId
-                                ) { line ->
-                                    mainHandler.post { logSink?.success(line) }
-                                }
+                                    sessionId = sessionId,
+                                    onLog = object : ProotLogCallback {
+                                        override fun onLog(line: String) {
+                                            mainHandler.post { logSink?.success(line) }
+                                        }
+                                        override fun onData(data: ByteArray) {
+                                            mainHandler.post {
+                                                logSink?.success(mapOf("sid" to sessionId, "data" to data))
+                                            }
+                                        }
+                                    }
+                                )
                                 mainHandler.post { result.success(exitCode) }
                             } catch (e: Exception) {
                                 mainHandler.post {
@@ -94,6 +122,7 @@ class MainActivity : FlutterActivity() {
                                 }
                             } finally {
                                 closeWriterFor(sessionId) // tiến trình đã thoát -> dọn luồng ghi riêng
+                                mainHandler.post { sessionEnded() }
                             }
                         }
                     }
@@ -112,7 +141,8 @@ class MainActivity : FlutterActivity() {
                     }
                     "killProot" -> {
                         val sessionId = call.argument<String>("sessionId") ?: "default"
-                        writerFor(sessionId).execute {
+                        // Không đi qua hàng đợi ghi: hàng đợi có thể đang kẹt
+                        prootExecutor.execute {
                             ProotLauncher.killProot(sessionId)
                             mainHandler.post { result.success(null) }
                         }

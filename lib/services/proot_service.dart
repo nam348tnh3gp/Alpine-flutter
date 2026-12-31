@@ -59,7 +59,8 @@ class PRootService {
   final void Function()? onProcessExited;
   Process? _currentProcess;
   final StringBuffer _logBuffer = StringBuffer();
-  StreamSubscription<String>? _logSub;
+  StreamSubscription<dynamic>? _logSub;
+  bool _cancelled = false;
   bool _running = false;
   String _sessionId = '';
 
@@ -80,9 +81,13 @@ class PRootService {
 
   Future<bool> isInstalled() async {
     final rootfs = await _rootfsDir();
-    final markerOk = File('$rootfs/${distro.markerFile}').existsSync();
-    final shOk = File('$rootfs/bin/sh').existsSync() ||
-        File('$rootfs/usr/bin/sh').existsSync();
+    // Không follow link: /bin/sh -> /bin/busybox trỏ tuyệt đối, chỉ đúng trong proot
+    bool exists(String path) =>
+        FileSystemEntity.typeSync(path, followLinks: false) !=
+        FileSystemEntityType.notFound;
+    if (File('$rootfs.installing').existsSync()) return false;
+    final markerOk = exists('$rootfs/${distro.markerFile}');
+    final shOk = exists('$rootfs/bin/sh') || exists('$rootfs/usr/bin/sh');
     if (markerOk && !shOk) {
       _log('⚠️ Phát hiện rootfs ${distro.displayName} cài dở (thiếu /bin/sh) - sẽ cài lại.');
     }
@@ -272,6 +277,7 @@ class PRootService {
       await Directory(rootfs).delete(recursive: true);
     }
     Directory(rootfs).createSync(recursive: true);
+    final flag = File('$rootfs.installing')..createSync();
 
     final urls = await _resolveUrls(abi);
 
@@ -394,6 +400,7 @@ class PRootService {
     File('$rootfs/etc/resolv.conf')
         .writeAsStringSync('nameserver 8.8.8.8\nnameserver 1.1.1.1\n');
 
+    flag.deleteSync();
     onProgress(1.0);
     _log('✅ Hoàn tất cài đặt ${distro.displayName} rootfs tại: $rootfs');
     if (distro.postInstallNote != null) {
@@ -433,11 +440,24 @@ class PRootService {
       return true;
     }
 
+    final hardLinks = <(String, String)>[];
     while (await reader.moveNext()) {
       final entry = reader.current;
       final header = entry.header;
       if (!isEntrySafe(entry.name)) continue;
       final outPath = '$rootfs/${entry.name}';
+
+      // Chặn ghi ra ngoài rootfs qua thư mục cha là symlink
+      var parent = p.dirname(p.normalize(outPath));
+      while (!Directory(parent).existsSync() && p.dirname(parent) != parent) {
+        parent = p.dirname(parent);
+      }
+      final real = Directory(parent).resolveSymbolicLinksSync();
+      final realRoot = Directory(rootfs).resolveSymbolicLinksSync();
+      if (real != realRoot && !p.isWithin(realRoot, real)) {
+        _log('🚫 Bỏ qua entry đi qua symlink ra ngoài: ${entry.name}');
+        continue;
+      }
 
       switch (header.typeFlag) {
         case TypeFlag.symlink:
@@ -463,7 +483,17 @@ class PRootService {
           Directory(outPath).createSync(recursive: true);
           dirCount++;
           break;
+        case TypeFlag.link:
+          final target = header.linkName;
+          if (target != null && isEntrySafe(target)) {
+            hardLinks.add((outPath, '$rootfs/$target'));
+          }
+          break;
         default:
+          if (FileSystemEntity.typeSync(outPath, followLinks: false) ==
+              FileSystemEntityType.link) {
+            Link(outPath).deleteSync();
+          }
           final outFile = File(outPath);
           outFile.parent.createSync(recursive: true);
           await entry.contents.pipe(outFile.openWrite());
@@ -475,6 +505,16 @@ class PRootService {
           (fileCount + dirCount + linkCount) % 200 == 0) {
         onProgress(fileCount + dirCount + linkCount);
       }
+    }
+    // Android cấm hardlink: thay bằng symlink tương đối
+    for (final (link, target) in hardLinks) {
+      if (FileSystemEntity.typeSync(link, followLinks: false) !=
+          FileSystemEntityType.notFound) {
+        continue;
+      }
+      Directory(p.dirname(link)).createSync(recursive: true);
+      Link(link).createSync(p.relative(target, from: p.dirname(link)));
+      linkCount++;
     }
     return (fileCount, dirCount, linkCount);
   }
@@ -490,6 +530,7 @@ class PRootService {
       throw Exception('PRootService đang chạy.');
     }
     _running = true;
+    _cancelled = false;
     _sessionId = DateTime.now().microsecondsSinceEpoch.toString();
 
     final libDir = await NativeBridge.getNativeLibraryDir();
@@ -525,6 +566,8 @@ class PRootService {
       '-b', '/dev',
       '-b', '/proc',
       '-b', '/sys',
+      '-b', '/proc/self/fd:/dev/fd',
+      '-b', '$tmpDir:/dev/shm',
       '-b', '$tmpDir:/tmp',
       '-w', '/root',
       ...command,
@@ -537,6 +580,8 @@ class PRootService {
       'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
       'HOME': '/root',
       'TERM': 'xterm-256color',
+      'COLORTERM': 'truecolor',
+      'LANG': 'C.UTF-8',
       'COLUMNS': cols.toString(),
       'LINES': rows.toString(),
       'PROOT_NO_SECCOMP': '1',
@@ -555,22 +600,32 @@ class PRootService {
     });
     _currentProcess = fake;
 
-    _logSub = ProotJNI.onLog.listen((line) {
-      if (line.startsWith('[$_sessionId][pty]')) {
-        String content = line.substring('[$_sessionId][pty]'.length);
-        if (content.isNotEmpty) {
-          final data = utf8.encode(content);
-          fake.addStdout(data);
-          onStdout?.call(content);
-        }
-      } else {
-        if (line.startsWith('[$_sessionId]')) {
-          _logBuffer.writeln(line.substring('[$_sessionId]'.length));
-          final bytes = utf8.encode('$line\n');
-          fake.addStderr(bytes);
-        }
+    final sid = _sessionId;
+    // Giải mã theo luồng: ký tự UTF-8 bị cắt giữa 2 lần đọc vẫn đúng
+    final text = StreamController<List<int>>(sync: true);
+    final textSub = text.stream
+        .transform(const Utf8Decoder(allowMalformed: true))
+        .listen((s) => onStdout?.call(s));
+
+    _logSub = ProotJNI.onLog.listen((event) {
+      if (event is Map) {
+        if (event['sid'] != sid) return;
+        final data = event['data'] as List<int>;
+        fake.addStdout(data);
+        text.add(data);
+      } else if (event is String && event.startsWith('[$sid]')) {
+        _logBuffer.writeln(event.substring('[$sid]'.length));
+        fake.addStderr(utf8.encode('$event\n'));
       }
     });
+
+    // Tab có thể đã bị đóng trong lúc đang chuẩn bị
+    if (_cancelled) {
+      await _logSub?.cancel();
+      await textSub.cancel();
+      _running = false;
+      return fake;
+    }
 
     int exitCode = -1;
     try {
@@ -589,6 +644,7 @@ class PRootService {
     } finally {
       await _logSub?.cancel();
       _logSub = null;
+      await text.close();
       fake.closeStdout();
       fake.closeStderr();
       fake.setExitCode(exitCode);
@@ -612,12 +668,9 @@ class PRootService {
   }
 
   void stop() {
-    if (_currentProcess != null) {
-      _currentProcess?.kill();
-      _currentProcess = null;
-    }
-    _running = false;
-    _logSub?.cancel();
-    _logSub = null;
+    // Không huỷ _logSub ở đây: start() tự dọn khi tiến trình thật sự thoát
+    _cancelled = true;
+    _currentProcess?.kill();
+    _currentProcess = null;
   }
 }
