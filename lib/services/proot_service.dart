@@ -211,31 +211,45 @@ class PRootService {
     }
   }
 
+  Future<String> _fetchText(String url) async {
+    final resp = await http
+        .get(Uri.parse(url))
+        .timeout(const Duration(seconds: 30));
+    if (resp.statusCode != 200) {
+      throw Exception('HTTP ${resp.statusCode} từ $url');
+    }
+    return resp.body;
+  }
+
   Future<List<String>> _resolveUrls(String abi) async {
     if (distro.archUrls.containsKey(abi)) {
       return List<String>.from(distro.archUrls[abi]!);
     }
 
-    if (distro.gentooAutobuilds?.containsKey(abi) ?? false) {
-      final cfg = distro.gentooAutobuilds![abi]!;
-      _log('🔎 Đang dò bản Gentoo mới nhất ($abi)...\n${cfg.latestUrl}');
-      final resp = await http.get(Uri.parse(cfg.latestUrl));
-      if (resp.statusCode != 200) {
-        throw Exception(
-            'Không đọc được ${cfg.latestFile}: HTTP ${resp.statusCode}');
+    final lxcArch = distro.lxc?.archs[abi];
+    if (lxcArch != null) {
+      const server = 'https://images.linuxcontainers.org';
+      final body = await _fetchText('$server/meta/1.0/index-system');
+      // Mỗi dòng: dist;release;arch;variant;build;path
+      final prefix =
+          '${distro.lxc!.dist};${distro.lxc!.release};$lxcArch;default;';
+      final lines = body.split('\n').where((l) => l.startsWith(prefix)).toList()
+        ..sort();
+      if (lines.isEmpty) {
+        throw Exception('Không có image $prefix trên $server.');
       }
-      final m = RegExp(r'(\S+\.tar\.xz)').firstMatch(resp.body);
+      return ['$server${lines.last.trim().split(';').last}rootfs.tar.xz'];
+    }
+
+    final voidArch = distro.voidArchs?[abi];
+    if (voidArch != null) {
+      const base = 'https://repo-default.voidlinux.org/live/current/';
+      final body = await _fetchText('${base}sha256sum.txt');
+      final m = RegExp('void-$voidArch-ROOTFS-[0-9]+\\.tar\\.xz').firstMatch(body);
       if (m == null) {
-        throw Exception(
-            'Không tìm thấy tarball .tar.xz trong ${cfg.latestFile}');
+        throw Exception('Không tìm thấy ROOTFS Void cho $voidArch.');
       }
-      final tarballPath = m.group(1)!;
-      final tarballName = tarballPath.contains('/')
-          ? tarballPath.split('/').last
-          : tarballPath;
-      final url = '${cfg.tarballBaseUrl}$tarballName';
-      _log('   -> tarball: $tarballName');
-      return [url];
+      return ['$base${m.group(0)}'];
     }
 
     if (distro.alpineLatest?.containsKey(abi) ?? false) {
@@ -339,7 +353,7 @@ class PRootService {
         }
       } else {
         _log('   ⚠️ Không tìm thấy xz binary trong APK — dùng XZDecoder '
-            'thuần Dart. Với Gentoo stage3 (~300MB nén → ~1GB tar) có thể '
+            'thuần Dart. Với rootfs lớn có thể '
             'OOM. Nhúng `libxz.so` + `liblzma.so` vào jniLibs để fix triệt để.');
         final xzBytes = await archiveFile.readAsBytes();
         final tarBytes = XZDecoder().decodeBytes(xzBytes);
@@ -397,7 +411,13 @@ class PRootService {
     for (final d in ['proc', 'sys', 'dev', 'tmp', 'root', 'etc']) {
       Directory('$rootfs/$d').createSync(recursive: true);
     }
-    File('$rootfs/etc/resolv.conf')
+    // Image có thể để resolv.conf là symlink (systemd-resolved): xoá link trước
+    final resolv = '$rootfs/etc/resolv.conf';
+    if (FileSystemEntity.typeSync(resolv, followLinks: false) ==
+        FileSystemEntityType.link) {
+      Link(resolv).deleteSync();
+    }
+    File(resolv)
         .writeAsStringSync('nameserver 8.8.8.8\nnameserver 1.1.1.1\n');
 
     flag.deleteSync();

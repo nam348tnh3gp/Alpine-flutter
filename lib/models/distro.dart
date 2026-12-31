@@ -9,8 +9,8 @@ class Distro {
 
   /// abi ('arm64-v8a' | 'armeabi-v7a') -> DANH SÁCH URL tải tarball trực tiếp
   /// (thử lần lượt; mirror sau là fallback khi mirror trước fail).
-  /// Rỗng nếu distro cần resolve URL động (xem [gentooAutobuilds],
-  /// [alpineLatest]).
+  /// Rỗng nếu distro cần resolve URL động (xem [alpineLatest],
+  /// [lxc], [voidArchs]).
   final Map<String, List<String>> archUrls;
 
   /// true nếu tarball nén .tar.xz (cần XZDecoder), false = .tar.gz (gzip).
@@ -22,17 +22,16 @@ class Distro {
   /// Ghi thêm vào log sau khi cài xong, nếu distro cần lưu ý gì thêm.
   final String? postInstallNote;
 
-  /// Gentoo xoá các bản build cũ theo thời gian, và ngay cả symlink
-  /// "current-stage3-*" (dùng ở bản trước) đôi khi 404 tuỳ mirror/route -
-  /// nên thay vào đó ta tự quét thư mục autobuilds/ (luôn ổn định, không
-  /// phải symlink) để tìm thư mục ngày-giờ MỚI NHẤT, rồi tự suy ra tên
-  /// file thay vì phụ thuộc bất kỳ con trỏ "latest" nào của Gentoo.
-  final Map<String, GentooAutobuild>? gentooAutobuilds;
-
   /// Alpine cũng xoá dần các bản minirootfs point-release cũ khỏi mirror
   /// (vd URL trỏ cứng tới 3.19.9 sẽ 404 khi 3.19.9 bị bỏ). Vì vậy ta
   /// resolve URL động qua `latest-releases.yaml` của branch stable.
   final Map<String, AlpineLatest>? alpineLatest;
+
+  /// Rootfs lấy từ images.linuxcontainers.org.
+  final LxcImage? lxc;
+
+  /// abi -> tên kiến trúc trong ROOTFS chính thức của Void.
+  final Map<String, String>? voidArchs;
 
   const Distro({
     required this.id,
@@ -42,37 +41,25 @@ class Distro {
     this.isXz = false,
     required this.markerFile,
     this.postInstallNote,
-    this.gentooAutobuilds,
     this.alpineLatest,
+    this.lxc,
+    this.voidArchs,
   });
 
   bool supportsAbi(String abi) =>
       archUrls.containsKey(abi) ||
-      (gentooAutobuilds?.containsKey(abi) ?? false) ||
-      (alpineLatest?.containsKey(abi) ?? false);
+      (alpineLatest?.containsKey(abi) ?? false) ||
+      (lxc?.archs.containsKey(abi) ?? false) ||
+      (voidArchs?.containsKey(abi) ?? false);
 }
 
-/// Cấu hình để tự dò bản Gentoo stage3 mới nhất từ thư mục autobuilds/.
-class GentooAutobuild {
-  final String archPath;   // 'arm64' | 'arm'
-  final String profile;    // 'arm64-openrc' | 'armv7a_hardfp-t64-openrc'
-  final String latestFile; // tên file latest-stage3-*.txt
+/// Image trên images.linuxcontainers.org (bản build mới nhất, variant default).
+class LxcImage {
+  final String dist;
+  final String release;
+  final Map<String, String> archs; // abi -> arch của LXC
 
-  const GentooAutobuild({
-    required this.archPath,
-    required this.profile,
-    required this.latestFile,
-  });
-
-  /// URL đầy đủ đến file latest-stage3-*.txt
-  String get latestUrl =>
-      'https://distfiles.gentoo.org/releases/$archPath/autobuilds/'
-      'current-stage3-$profile/$latestFile';
-
-  /// Thư mục chứa tarball (dùng để ghép URL sau khi đọc tên file).
-  String get tarballBaseUrl =>
-      'https://distfiles.gentoo.org/releases/$archPath/autobuilds/'
-      'current-stage3-$profile/';
+  const LxcImage(this.dist, this.release, this.archs);
 }
 
 /// Cấu hình để tự dò bản Alpine minirootfs mới nhất.
@@ -171,34 +158,72 @@ class Distros {
     markerFile: 'etc/arch-release',
   );
 
-  static const gentoo = Distro(
-    id: 'gentoo',
-    displayName: 'Gentoo',
-    description: 'Stage3 OpenRC (~200-300MB, giải nén nặng hơn nhiều). Cần '
-        'RAM rộng rãi lúc cài vì phải giải nén .tar.xz trong bộ nhớ.',
+  static const _arm64 = {'arm64-v8a': 'arm64'};
+
+  static const debian = Distro(
+    id: 'debian',
+    displayName: 'Debian 13',
+    description: 'Ổn định, dùng apt. Có cả arm64 và arm 32-bit.',
     archUrls: {},
     isXz: true,
-    markerFile: 'etc/gentoo-release',
-    gentooAutobuilds: {
-      'arm64-v8a': GentooAutobuild(
-        archPath: 'arm64',
-        profile: 'arm64-openrc',
-        latestFile: 'latest-stage3-arm64-openrc.txt',
-      ),
-      'armeabi-v7a': GentooAutobuild(
-        archPath: 'arm',
-        profile: 'armv7a_hardfp-t64-openrc',
-        latestFile: 'latest-stage3-armv7a_hardfp-t64-openrc.txt',
-      ),
-    },
-    postInstallNote:
-        '⚠️ Gentoo mới cài chỉ có stage3 gốc, CHƯA có portage tree (danh '
-        'sách package). Chạy lệnh sau trong CLI trước khi dùng "emerge":\n'
-        '  emerge-webrsync\n'
-        '(lệnh này tải khá nặng và mất vài phút)',
+    markerFile: 'etc/os-release',
+    lxc: LxcImage('debian', 'trixie',
+        {'arm64-v8a': 'arm64', 'armeabi-v7a': 'armhf'}),
   );
 
-  static const all = [alpine, ubuntu, arch, gentoo];
+  static const voidLinux = Distro(
+    id: 'void',
+    displayName: 'Void Linux',
+    description: 'Gọn nhẹ, rolling release, dùng xbps. Có arm64 và arm 32-bit.',
+    archUrls: {},
+    isXz: true,
+    markerFile: 'etc/os-release',
+    voidArchs: {'arm64-v8a': 'aarch64', 'armeabi-v7a': 'armv7l'},
+  );
+
+  static const fedora = Distro(
+    id: 'fedora',
+    displayName: 'Fedora 44',
+    description: 'Phần mềm mới, dùng dnf. Chỉ arm64.',
+    archUrls: {},
+    isXz: true,
+    markerFile: 'etc/os-release',
+    lxc: LxcImage('fedora', '44', _arm64),
+  );
+
+  static const alma = Distro(
+    id: 'almalinux',
+    displayName: 'AlmaLinux 10',
+    description: 'Tương thích RHEL, dùng dnf. Chỉ arm64.',
+    archUrls: {},
+    isXz: true,
+    markerFile: 'etc/os-release',
+    lxc: LxcImage('almalinux', '10', _arm64),
+  );
+
+  static const opensuse = Distro(
+    id: 'opensuse',
+    displayName: 'openSUSE Tumbleweed',
+    description: 'Rolling release, dùng zypper. Chỉ arm64.',
+    archUrls: {},
+    isXz: true,
+    markerFile: 'etc/os-release',
+    lxc: LxcImage('opensuse', 'tumbleweed', _arm64),
+  );
+
+  static const kali = Distro(
+    id: 'kali',
+    displayName: 'Kali Linux',
+    description: 'Dùng apt, kho công cụ bảo mật. Chỉ arm64.',
+    archUrls: {},
+    isXz: true,
+    markerFile: 'etc/os-release',
+    lxc: LxcImage('kali', 'current', _arm64),
+  );
+
+  static const all = [
+    alpine, debian, ubuntu, arch, voidLinux, fedora, alma, opensuse, kali
+  ];
 
   static Distro byId(String id) =>
       all.firstWhere((d) => d.id == id, orElse: () => alpine);

@@ -5,6 +5,7 @@ import 'package:xterm/xterm.dart';
 import '../services/proot_service.dart';
 import '../services/app_settings.dart';
 import '../models/distro.dart';
+import '../services/native_bridge.dart';
 
 /// Đối tượng đại diện cho một phiên terminal (tab)
 class TerminalTab {
@@ -109,7 +110,13 @@ class _HomeScreenState extends State<HomeScreen> {
 
   // ==================== Kiểm tra & cài đặt rootfs ====================
 
+  String? _abi;
+
+  Iterable<Distro> get _availableDistros =>
+      Distros.all.where((d) => _abi == null || d.supportsAbi(_abi!));
+
   Future<void> _checkInstalled() async {
+    _abi = await NativeBridge.getAbi();
     final results = <String, bool>{};
     for (final d in Distros.all) {
       final tempService = PRootService(distro: d, onLog: (_) {});
@@ -481,7 +488,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   const Text('🐧 Quản lý Distro',
                       style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
                   const SizedBox(height: 12),
-                  ...Distros.all.map((d) => _buildDistroCard(d, sheetSetState: setSheetState)),
+                  ..._availableDistros.map((d) => _buildDistroCard(d, sheetSetState: setSheetState)),
                 ],
               ),
             ),
@@ -792,7 +799,7 @@ class _HomeScreenState extends State<HomeScreen> {
           const Text('🐧 Chọn distro để cài',
               style: TextStyle(fontWeight: FontWeight.bold)),
           const SizedBox(height: 12),
-          ...Distros.all.map((d) => _buildDistroCard(d)),
+          ..._availableDistros.map((d) => _buildDistroCard(d)),
         ],
       ),
     );
